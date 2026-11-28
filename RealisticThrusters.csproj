@@ -15,6 +15,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="Data\Scripts\RealisticThrusters\Thruster.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Mal.Mdk2.ModAnalyzers" Version="*" />
     <PackageReference Include="Mal.Mdk2.References" Version="*" />
   </ItemGroup>
