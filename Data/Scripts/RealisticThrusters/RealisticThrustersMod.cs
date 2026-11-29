@@ -1,11 +1,15 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using Sandbox.Game;
 using Sandbox.Game.Entities;
 using Sandbox.ModAPI;
 using VRage.Collections;
 using VRage.Game;
 using VRage.Game.Components;
+using VRage.Game.Entity;
 using VRage.Game.ModAPI;
 using VRage.ModAPI;
 using VRage.Utils;
@@ -21,40 +25,58 @@ namespace Digi.RealisticThrusters
         /// </summary>
         public const string ForceRealisticTag = "force-realistic-thrust";
 
-        public static bool TestDebugDraw = false;
-        public static bool TestNoThrustEvent = false;
-        public static bool TestOldCancel = false;
+        const bool Profiling = false;
+        public static bool TestDebugDraw;
 
         public static RealisticThrustersMod Instance;
 
+        int MainThreadId;
+
         public const int LogicUpdateInterval = 60 * 5;
         private int LogicUpdateIndex;
-        private readonly List<GridLogic> GridLogic = new List<GridLogic>();
-        public readonly List<GridLogic> GridLogicPerTick = new List<GridLogic>();
-        private readonly Dictionary<long, GridLogic> GridLogicLookup = new Dictionary<long, GridLogic>();
+
+        public readonly List<GridLogic> GridLogic = new List<GridLogic>();
         private readonly List<int> RemoveLogicIndex = new List<int>();
+
+        private readonly Dictionary<long, GridLogic> GridLogicLookup = new Dictionary<long, GridLogic>();
+
+        public readonly List<GridLogic> GridLogicPerTick = new List<GridLogic>();
+        private ConcurrentQueue<GridLogic> Queue = new ConcurrentQueue<GridLogic>();
+        private bool QueueHasItems = false;
+
         private readonly MyConcurrentPool<GridLogic> LogicPool = new MyConcurrentPool<GridLogic>();
 
         private const int PlayersUpdateInterval = 60 * 10; // forced instant from player connect/disconnect events too
         private int PlayersUpdateAtTick = 0;
 
         public readonly Dictionary<IMyCharacter, IMyPlayer> CharacterPlayerLookup = new Dictionary<IMyCharacter, IMyPlayer>();
-        Func<IMyPlayer, bool> CollectPlayersFunc;
+        private Func<IMyPlayer, bool> CollectPlayersFunc;
+
+        private Rendering Rendering;
 
         public override void LoadData()
         {
             Instance = this;
+            MainThreadId = Environment.CurrentManagedThreadId;
             try
             {
                 Log.ModName = "Realistic Thrusters";
+                bool isDS = MyAPIGateway.Session.IsServer && MyAPIGateway.Utilities.IsDedicated;
+
+                if(!isDS)
+                {
+                    Rendering = new Rendering();
+                }
 
                 // only for singleplayer as they're not sync'd
                 if(MyAPIGateway.Session.IsServer && MyAPIGateway.Session.OnlineMode == MyOnlineModeEnum.OFFLINE)
                 {
                     Log.Info("Debug settings (to enable create a file with the name in mod's Storage folder):");
                     CheckDebugSetting(ref TestDebugDraw, "test-debug-draw");
-                    CheckDebugSetting(ref TestNoThrustEvent, "test-no-thrust-event");
-                    CheckDebugSetting(ref TestOldCancel, "test-old-cancel");
+                }
+                else
+                {
+                    Log.Info("Debug settings are only available for singleplayer/offline worlds");
                 }
 
                 CollectPlayersFunc = CollectPlayers;
@@ -115,7 +137,13 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        void PrintFactions(List<IMyFaction> factions, string kind)
+        public void SchedulePerTick(GridLogic gridLogic)
+        {
+            Queue.Enqueue(gridLogic);
+            QueueHasItems = true;
+        }
+
+        static void PrintFactions(List<IMyFaction> factions, string kind)
         {
             Log.Info($"Detected {kind} factions ({factions.Count}):");
             foreach(IMyFaction faction in factions)
@@ -143,6 +171,8 @@ namespace Digi.RealisticThrusters
         {
             try
             {
+                RealisticThrustersMod.AssertThread(nameof(EntityAdded)); // DEBUG assert thread
+
                 var grid = ent as MyCubeGrid;
                 if(grid != null && grid.CreatePhysics)
                 {
@@ -160,6 +190,9 @@ namespace Digi.RealisticThrusters
                         GridLogic.Add(logic);
                         GridLogicLookup.Add(grid.EntityId, logic);
                     }
+
+                    grid.OnMarkForClose -= GridMarkedForClose;
+                    grid.OnMarkForClose += GridMarkedForClose;
                 }
             }
             catch(Exception e)
@@ -211,99 +244,210 @@ namespace Digi.RealisticThrusters
             PlayersUpdateAtTick = 0; // force an early players list update next tick
         }
 
-        public override void UpdateBeforeSimulation()
+        void GridMarkedForClose(MyEntity ent)
         {
-            // no try-catch, let it crash as this is pretty mission-critical
+            RealisticThrustersMod.AssertThread(nameof(GridMarkedForClose)); // DEBUG assert thread
 
-            int logicCount = GridLogic.Count;
-            if(logicCount == 0)
-                return;
-
-            int tick = MyAPIGateway.Session.GameplayFrameCounter;
-
-            if(PlayersUpdateAtTick < tick)
+            if(!(ent is MyCubeGrid))
             {
-                PlayersUpdateAtTick = tick + PlayersUpdateInterval;
-                CharacterPlayerLookup.Clear();
-                MyAPIGateway.Players.GetPlayers(null, CollectPlayersFunc);
+                Log.Error($"Unexpected: GridMarkedForClose got {ent.GetType().Name} type. entity: {ent.DisplayName} ({ent.EntityId})");
+                return;
             }
 
-            // logic from MyDistributedUpdater
-            LogicUpdateIndex = (LogicUpdateIndex + 1) % LogicUpdateInterval;
+            var logic = GridLogicLookup.GetValueOrDefault(ent.EntityId, null);
+            if(logic == null)
+            {
+                Log.Error($"Unexpected: grid logic not found when removing a grid that is supposed to have logic... grid: {ent.DisplayName} ({ent.EntityId})");
+                return;
+            }
 
-            for(int i = LogicUpdateIndex; i < logicCount; i += LogicUpdateInterval)
+            RemoveGridLogic(logic);
+        }
+
+        void RemoveGridLogic(GridLogic findLogic)
+        {
+            for(int i = 0; i < GridLogic.Count; i++)
             {
                 GridLogic logic = GridLogic[i];
-                if(logic.Grid.MarkedForClose)
+                if(logic == findLogic)
                 {
-                    RemoveLogicIndex.Add(i);
-                    continue;
+                    RemoveGridLogic(i);
+                    return;
+                }
+            }
+        }
+
+        void RemoveGridLogic(int index)
+        {
+            GridLogic logic = GridLogic[index];
+
+            logic.Grid.OnMarkForClose -= GridMarkedForClose;
+
+            GridLogic.RemoveAtFast(index);
+            GridLogicLookup.Remove(logic.Grid.EntityId);
+            GridLogicPerTick.Remove(logic);
+
+            logic.Reset();
+            LogicPool.Return(logic);
+        }
+
+        public override void UpdateBeforeSimulation()
+        {
+            // no exception catch, let it crash as this is pretty mission-critical
+            try
+            {
+                if(Profiling)
+                    ProfileSW.Restart();
+
+                int tick = MyAPIGateway.Session.GameplayFrameCounter;
+
+                if(PlayersUpdateAtTick < tick)
+                {
+                    PlayersUpdateAtTick = tick + PlayersUpdateInterval;
+                    CharacterPlayerLookup.Clear();
+                    MyAPIGateway.Players.GetPlayers(null, CollectPlayersFunc);
                 }
 
-                logic.RareUpdate();
-            }
+                int logicCount = GridLogic.Count;
+                if(logicCount == 0)
+                    return;
 
-            if(RemoveLogicIndex.Count > 0)
-            {
-                try
+                // logic from MyDistributedUpdater
+                LogicUpdateIndex = (LogicUpdateIndex + 1) % LogicUpdateInterval;
+
+                for(int i = LogicUpdateIndex; i < logicCount; i += LogicUpdateInterval)
                 {
-                    // sort ascending + iterate in reverse is required to avoid shifting indexes as we're removing.
-                    RemoveLogicIndex.Sort();
-
-                    for(int i = (RemoveLogicIndex.Count - 1); i >= 0; i--)
+                    GridLogic logic = GridLogic[i];
+                    if(logic.Grid.MarkedForClose)
                     {
-                        int index = RemoveLogicIndex[i];
-                        GridLogic logic = GridLogic[index];
-
-                        GridLogic.RemoveAtFast(index);
-                        GridLogicLookup.Remove(logic.Grid.EntityId);
-                        GridLogicPerTick.Remove(logic);
-
-                        logic.Reset();
-                        LogicPool.Return(logic);
+                        RemoveLogicIndex.Add(i);
+                        continue;
                     }
-                }
-                finally
-                {
-                    RemoveLogicIndex.Clear();
-                }
-            }
 
-            for(int i = GridLogicPerTick.Count - 1; i >= 0; i--)
-            {
-                GridLogic logic = GridLogicPerTick[i];
-
-                if(!logic.NeedsPerTickUpdate)
-                {
-                    GridLogicPerTick.RemoveAtFast(i);
-                    continue;
+                    logic.RareUpdate();
                 }
 
-                logic.PerTickUpdate();
-            }
-
-            if(TestDebugDraw)
-            {
-                try
+                if(RemoveLogicIndex.Count > 0)
                 {
-                    var material = MyStringId.GetOrCompute("WhiteDot");
-
-                    foreach(var logic in GridLogicPerTick)
+                    try
                     {
-                        foreach(var thruster in logic.Grid.GetFatBlocks<MyThrust>())
+                        // sort ascending + iterate in reverse is required to avoid shifting indexes as we're removing.
+                        RemoveLogicIndex.Sort();
+
+                        for(int i = (RemoveLogicIndex.Count - 1); i >= 0; i--)
                         {
-                            bool active = logic.ActiveThrusters.Contains(thruster);
-                            var sphere = thruster.PositionComp.WorldVolume;
-                            MyTransparentGeometry.AddPointBillboard(material, (active ? Color.Lime : Color.Red),
-                                sphere.Center, (float)sphere.Radius / 2f, 0f,
-                                blendType: VRageRender.MyBillboard.BlendTypeEnum.AdditiveTop);
+                            int index = RemoveLogicIndex[i];
+                            RemoveGridLogic(index);
                         }
                     }
+                    finally
+                    {
+                        RemoveLogicIndex.Clear();
+                    }
                 }
-                catch(Exception e)
+
+                if(QueueHasItems)
                 {
-                    Log.Error(e);
+                    GridLogic logic;
+                    while(Queue.TryDequeue(out logic))
+                    {
+                        GridLogicPerTick.Add(logic);
+                    }
+
+                    QueueHasItems = false;
                 }
+
+                for(int i = GridLogicPerTick.Count - 1; i >= 0; i--)
+                {
+                    GridLogic logic = GridLogicPerTick[i];
+
+                    if(!logic.NeedsPerTickUpdate || logic.Grid.MarkedForClose)
+                    {
+                        GridLogicPerTick.RemoveAtFast(i);
+                        continue;
+                    }
+
+                    logic.PerTickUpdate();
+                }
+            }
+            finally
+            {
+                if(Profiling)
+                {
+                    ProfileSW.Stop();
+                    ProfileHistory.Enqueue(ProfileSW.Elapsed);
+                    if(ProfileHistory.Count > 60 * 2)
+                        ProfileHistory.Dequeue();
+
+                    DrawProfiling();
+                }
+            }
+        }
+
+        public override void Draw()
+        {
+            Rendering?.Draw();
+        }
+
+        Stopwatch ProfileSW = Profiling ? new Stopwatch() : null;
+        Queue<TimeSpan> ProfileHistory = Profiling ? new Queue<TimeSpan>() : null;
+
+        void DrawProfiling()
+        {
+            try
+            {
+                var mat = MyStringId.GetOrCompute("Square");
+                Vector2 pos = new Vector2(0f, 0.3f);
+
+                Vector2I barSizePx = new Vector2I(4, 120);
+                int spacingPx = 2;
+                var bgSize = MyScreenSpace.PixelSizeToNormalized(new Vector2((barSizePx.X + spacingPx) * ProfileHistory.Count, barSizePx.Y));
+                MyScreenSpaceSprite.Draw(mat, pos, bgSize, Color.Black * 0.5f,
+                    MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_BOTTOM, layer: MyScreenSpaceLayer.AboveEverything);
+
+                float graphHeightMs = 1f;
+                float lastMs = -1f;
+
+                foreach(var timespan in ProfileHistory)
+                {
+                    float load = (float)(timespan.TotalMilliseconds / graphHeightMs);
+
+                    var size = MyScreenSpace.PixelSizeToNormalized(new Vector2(barSizePx.X, load * barSizePx.Y));
+
+                    MyScreenSpaceSprite.Draw(mat, pos, size, Color.Lerp(Color.Lime, Color.Red, load),
+                        MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_BOTTOM, layer: MyScreenSpaceLayer.AboveEverything);
+
+                    pos.X += MyScreenSpace.PixelSizeToNormalized(new Vector2(barSizePx.X + spacingPx, 0)).X;
+
+                    lastMs = (float)timespan.TotalMilliseconds;
+                }
+
+                float avg = (float)ProfileHistory.Average(ts => ts.TotalMilliseconds);
+                float min = (float)ProfileHistory.Min(ts => ts.TotalMilliseconds);
+                float max = (float)ProfileHistory.Max(ts => ts.TotalMilliseconds);
+                const string Format = "0.##########";
+                string text = $"Latest: {lastMs.ToString(Format)}\n" +
+                              $"Avg: {avg.ToString(Format)} ms\n" +
+                              $"Min: {min.ToString(Format)} ms\n" +
+                              $"Max: {max.ToString(Format)} ms";
+
+                MyScreenSpaceText.Draw(MyFontEnum.Debug, text, new Vector2(0f, 0.01f), 0.7f, Color.White,
+                    MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_TOP, layer: MyScreenSpaceLayer.AboveEverything);
+            }
+            catch(Exception e)
+            {
+                Log.Error(e);
+            }
+        }
+
+        public static void AssertThread(object caller)
+        {
+            var threadId = Environment.CurrentManagedThreadId;
+            if(threadId != Instance.MainThreadId)
+            {
+                string msg = $"{caller?.ToString() ?? "UNKNOWN"} called from thread #{threadId}";
+                Log.Error(msg);
+                MyLog.Default.WriteLineAndConsole($"[DEBUG] {Instance.ModContext.ModName}: {msg}");
             }
         }
     }

@@ -3,8 +3,8 @@ using System.Collections.Generic;
 using Sandbox.Game.Entities;
 using Sandbox.ModAPI;
 using VRage.Game.Components;
-using VRage.Game.Components.Interfaces;
 using VRage.Game.ModAPI;
+using VRage.Library.Threading;
 using VRage.ModAPI;
 using VRageMath;
 
@@ -27,7 +27,12 @@ namespace Digi.RealisticThrusters
 
         public bool NeedsPerTickUpdate = false;
 
-        internal readonly HashSet<MyThrust> ActiveThrusters = new HashSet<MyThrust>();
+        readonly HashSet<MyThrust> ActiveThrustersUnique = new HashSet<MyThrust>(); // threaded use
+        SpinLockRef ActiveThrustersUniqueLock = new SpinLockRef();
+        bool ThrustersChanged = false;
+
+        public readonly List<MyThrust> ActiveThrusters = new List<MyThrust>();
+        int ActiveThrustersCount; // for threads
 
         private readonly HashSet<IMyShipController> ShipControllers = new HashSet<IMyShipController>();
 
@@ -41,6 +46,8 @@ namespace Digi.RealisticThrusters
         {
             try
             {
+                RealisticThrustersMod.AssertThread(nameof(Init)); // DEBUG assert thread
+
                 if(grid == null)
                     throw new Exception("given grid was null!");
 
@@ -64,7 +71,10 @@ namespace Digi.RealisticThrusters
                 Grid.IsPreviewChanged += PreviewChanged;
 
                 var gridAPI = (IMyCubeGrid)Grid;
-                gridAPI.ControlSystem.IsControlledChanged += ControlledChanged;
+                if(gridAPI.ControlSystem == null)
+                    Log.Error($"grid ControlSystem is null for {grid.DisplayName} ({grid.EntityId})");
+                else
+                    gridAPI.ControlSystem.IsControlledChanged += ControlledChanged;
 
                 RareUpdate();
                 RefreshNeedsPerTickUpdate();
@@ -96,6 +106,7 @@ namespace Digi.RealisticThrusters
                 }
 
                 ActiveThrusters.Clear();
+                ActiveThrustersCount = 0;
                 ShipControllers.Clear();
             }
             catch(Exception e)
@@ -104,39 +115,20 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        void StaticChanged(MyCubeGrid grid, bool isStatic)
-        {
-            RefreshNeedsPerTickUpdate();
-        }
-
-        void PreviewChanged(bool newValue)
-        {
-            RefreshNeedsPerTickUpdate();
-        }
-
-        void ControlledChanged(bool arg1, IMyCubeGrid arg2)
-        {
-            RareUpdate();
-        }
-
         void BlockAdded(MyCubeBlock block)
         {
             try
             {
+                RealisticThrustersMod.AssertThread(nameof(BlockAdded)); // DEBUG assert thread
+
                 var thrust = block as MyThrust;
                 if(thrust != null)
                 {
-                    if(!RealisticThrustersMod.TestNoThrustEvent)
+                    if(thrust.BlockDefinition.ForceMagnitude > 0)
                     {
                         thrust.ThrustChanged -= Thruster_StrengthChanged; // ensure a single callback
                         thrust.ThrustChanged += Thruster_StrengthChanged;
-                        Thruster_StrengthChanged(thrust, 0f, thrust.CurrentStrength);
-                    }
-                    else
-                    {
-                        thrust.IsWorkingChanged -= Thruster_WorkingChanged; // ensure a single callback
-                        thrust.IsWorkingChanged += Thruster_WorkingChanged;
-                        Thruster_WorkingChanged(thrust);
+                        Thruster_StrengthChanged(thrust, 0f, ((IMyThrust)thrust).CurrentThrustPercentage);
                     }
                     return;
                 }
@@ -164,17 +156,12 @@ namespace Digi.RealisticThrusters
         {
             try
             {
+                RealisticThrustersMod.AssertThread(nameof(BlockRemoved)); // DEBUG assert thread
+
                 var thrust = block as MyThrust;
                 if(thrust != null)
                 {
-                    if(!RealisticThrustersMod.TestNoThrustEvent)
-                    {
-                        thrust.ThrustChanged -= Thruster_StrengthChanged;
-                    }
-                    else
-                    {
-                        thrust.IsWorkingChanged -= Thruster_WorkingChanged;
-                    }
+                    thrust.ThrustChanged -= Thruster_StrengthChanged;
                     return;
                 }
 
@@ -197,6 +184,22 @@ namespace Digi.RealisticThrusters
             }
         }
 
+        void StaticChanged(MyCubeGrid grid, bool isStatic)
+        {
+            RefreshNeedsPerTickUpdate();
+        }
+
+        void PreviewChanged(bool newValue)
+        {
+            RefreshNeedsPerTickUpdate();
+        }
+
+        void ControlledChanged(bool arg1, IMyCubeGrid arg2)
+        {
+            RealisticThrustersMod.AssertThread(nameof(ControlledChanged)); // DEBUG assert thread
+            RareUpdate();
+        }
+
         /// <summary>
         /// Triggered by events and also runs roughly every <see cref="RealisticThrustersMod.LogicUpdateInterval"/> ticks.
         /// </summary>
@@ -217,7 +220,7 @@ namespace Digi.RealisticThrusters
                     }
                 }
 
-                if(ActiveThrusters.Count == 0
+                if((ActiveThrustersCount == 0 && !ThrustersChanged)
                 || Grid.IsPreview
                 || Grid.IsStatic
                 || !newHasPhysics
@@ -241,10 +244,11 @@ namespace Digi.RealisticThrusters
             }
         }
 
+        // WARNING: may be called from threads
         void RefreshNeedsPerTickUpdate()
         {
             bool shouldUpdate = RealisticThrusters
-                             && ActiveThrusters.Count > 0
+                             && (ActiveThrustersCount > 0 || ThrustersChanged)
                              && !Grid.IsPreview
                              && !Grid.IsStatic
                              && Grid.Physics != null
@@ -256,7 +260,7 @@ namespace Digi.RealisticThrusters
 
                 if(shouldUpdate)
                 {
-                    RealisticThrustersMod.Instance.GridLogicPerTick.Add(this);
+                    RealisticThrustersMod.Instance.SchedulePerTick(this);
                 }
                 else
                 {
@@ -265,108 +269,117 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        void Thruster_WorkingChanged(MyCubeBlock block)
+        // WARNING: called from threads
+        void Thruster_StrengthChanged(IMyThrust thruster, float oldPercent, float newPercent)
         {
-            if(block.IsWorking)
-            {
-                if(ActiveThrusters.Add((MyThrust)block) && ActiveThrusters.Count == 1)
-                {
-                    RefreshNeedsPerTickUpdate();
-                }
-            }
-            else
-            {
-                ActiveThrusters.Remove((MyThrust)block);
+            bool add = thruster.IsWorking && newPercent > 0;
+            bool modified;
+            MyThrust thrust = (MyThrust)thruster;
 
-                if(ActiveThrusters.Count == 0)
-                    NeedsPerTickUpdate = false;
+            using(ActiveThrustersUniqueLock.Acquire())
+            {
+                if(add)
+                    modified = ActiveThrustersUnique.Add(thrust);
+                else
+                    modified = ActiveThrustersUnique.Remove(thrust);
+            }
+
+            if(modified)
+            {
+                ThrustersChanged = true;
+                if(add)
+                    RefreshNeedsPerTickUpdate();
             }
         }
 
-        void Thruster_StrengthChanged(IMyThrust thruster, float oldStrength, float newStrength)
+        class PerDirData
         {
-            if(thruster.IsWorking && newStrength > 0)
-            {
-                if(ActiveThrusters.Add((MyThrust)thruster) && ActiveThrusters.Count == 1)
-                {
-                    RefreshNeedsPerTickUpdate();
-                }
-            }
-            else
-            {
-                ActiveThrusters.Remove((MyThrust)thruster);
-
-                if(ActiveThrusters.Count == 0)
-                    NeedsPerTickUpdate = false;
-            }
+            public Vector3D ForceWeightedPositions;
+            public double TotalForce;
         }
 
+        static readonly PerDirData[] PerDirDatas = new PerDirData[6]
+        {
+            new PerDirData(),
+            new PerDirData(),
+            new PerDirData(),
+            new PerDirData(),
+            new PerDirData(),
+            new PerDirData(),
+        };
+
+        // Main thread only
         public void PerTickUpdate()
         {
-            //if(ActiveThrusters.Count == 0
-            //|| Grid.IsPreview
-            //|| Grid.IsStatic
-            //|| Grid.Physics == null
-            //|| !Grid.Physics.Enabled)
-            //{
-            //    NeedsPerTickUpdate = false;
-            //    return;
-            //}
+            if(ThrustersChanged)
+            {
+                ActiveThrusters.Clear();
 
-            var groupCoM = MyGridPhysicalGroupData.GetGroupSharedProperties(Grid).CoMWorld;
+                using(ActiveThrustersUniqueLock.Acquire())
+                {
+                    foreach(var thruster in ActiveThrustersUnique)
+                    {
+                        ActiveThrusters.Add(thruster);
+                    }
+                }
+
+                ActiveThrustersCount = ActiveThrusters.Count;
+                ThrustersChanged = false;
+
+                if(ActiveThrustersCount == 0)
+                    return;
+            }
+
+            Vector3D groupCoM = MyGridPhysicalGroupData.GetGroupSharedProperties(Grid).CoMWorld;
             MatrixD gridMatrix = Grid.WorldMatrix;
 
-            if(RealisticThrustersMod.TestOldCancel) // condition like this to minimize impact from the condition itself
+            for(int i = 0; i < 6; i++)
             {
-                foreach(MyThrust thruster in ActiveThrusters)
-                {
-                    float newtons = thruster.BlockDefinition.ForceMagnitude * thruster.CurrentStrength;
-                    if(newtons < 0.0001f)
-                        continue;
-
-                    Vector3D thrustDir = gridMatrix.GetDirectionVector(Base6Directions.GetOppositeDirection(thruster.Orientation.Forward));
-                    Vector3D forceVec = thrustDir * newtons;
-
-                    // cancel the thruster's force at grid-group center of mass
-                    Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, -forceVec, groupCoM, null);
-
-                    // apply the thruster's force at its position
-                    Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, forceVec, thruster.PositionComp.WorldVolume.Center, null);
-                }
+                var data = PerDirDatas[i];
+                data.ForceWeightedPositions = Vector3D.Zero;
+                data.TotalForce = 0;
             }
-            else
+
+            for(int i = 0; i < ActiveThrusters.Count; i++)
             {
-                Vector3D totalCancelForce = Vector3D.Zero;
+                MyThrust thruster = ActiveThrusters[i];
 
-                foreach(MyThrust thruster in ActiveThrusters)
-                {
-                    float newtons = thruster.BlockDefinition.ForceMagnitude * thruster.CurrentStrength;
-                    if(newtons < 0.0001f)
-                        continue;
+                // CurrentStrength already includes planetary effects, see MyThrusterBlockThrustComponent.UpdateThrustStrength()
+                // ThrustForceLength is block definition + ModAPI multiplier
+                float newtons = thruster.ThrustForceLength * thruster.CurrentStrength;
 
-                    Vector3D thrustDir = gridMatrix.GetDirectionVector(Base6Directions.GetOppositeDirection(thruster.Orientation.Forward));
-                    Vector3D forceVec = thrustDir * newtons;
+                // position where to move the force for this thruster
+                Vector3D localPos = (thruster.Max + thruster.Min) * Grid.GridSizeHalf;
 
-                    // cancel the thruster's force at grid-group center of mass
-                    totalCancelForce -= forceVec;
+                int dirIdx = (int)thruster.Orientation.Forward;
+                var data = PerDirDatas[dirIdx];
+                data.ForceWeightedPositions += localPos * newtons;
+                data.TotalForce += newtons;
+            }
 
-                    // apply the thruster's force at its position
-                    Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, forceVec, thruster.PositionComp.WorldVolume.Center, null);
-                }
+            for(int i = 0; i < 6; i++)
+            {
+                var data = PerDirDatas[i];
+                if(Math.Abs(data.TotalForce) <= 1e-9)
+                    continue;
 
-                if(totalCancelForce.LengthSquared() > 0)
-                    Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, totalCancelForce, groupCoM, null);
+                Vector3D flameDir = gridMatrix.GetDirectionVector((Base6Directions.Direction)i);
+                Vector3D centerOfThrust = Vector3D.Transform(data.ForceWeightedPositions / data.TotalForce, ref gridMatrix);
+
+                // applyImmediately true is for main thread, false is for threads
+                Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, flameDir * data.TotalForce, groupCoM, null, applyImmediately: true);
+                Grid.Physics.AddForce(MyPhysicsForceType.APPLY_WORLD_FORCE, flameDir * -data.TotalForce, centerOfThrust, null, applyImmediately: true);
             }
         }
 
         void ShipCtrl_CustomDataChanged(IMyTerminalBlock _unused)
         {
-            RefreshShipCtrlCustomData();
+            MyAPIGateway.Utilities.InvokeOnGameThread(() => RefreshShipCtrlCustomData());
         }
 
         void ShipCtrl_OwnershipChanged(IMyTerminalBlock _unused)
         {
-            RefreshShipCtrlCustomData();
+            MyAPIGateway.Utilities.InvokeOnGameThread(() => RefreshShipCtrlCustomData());
         }
 
         void RefreshShipCtrlCustomData(bool addedBlock = false)
@@ -475,6 +488,22 @@ namespace Digi.RealisticThrusters
         public void NpcFactionEdited()
         {
             _lastCheckedOwner = -1;
+        }
+
+        public override string ToString()
+        {
+            int uniqueThrusts = -1;
+
+            using(ActiveThrustersUniqueLock.Acquire())
+            {
+                uniqueThrusts = ActiveThrustersUnique.Count;
+            }
+
+            return $"{Grid.DisplayName}\n" +
+                   $"NeedsPerTickUpdate={NeedsPerTickUpdate}\n" +
+                   $"ActiveThrusters={ActiveThrusters.Count} vs {ActiveThrustersCount}\n" +
+                   $"ThrustersChanged={ThrustersChanged}\n" +
+                   $"ActiveThrustersUnique={uniqueThrusts}";
         }
     }
 }
