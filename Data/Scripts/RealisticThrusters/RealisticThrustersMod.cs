@@ -25,7 +25,7 @@ namespace Digi.RealisticThrusters
         /// </summary>
         public const string ForceRealisticTag = "force-realistic-thrust";
 
-        const bool Profiling = false;
+        public const bool Profiling = false;
         public static bool TestDebugDraw;
 
         public static RealisticThrustersMod Instance;
@@ -49,7 +49,10 @@ namespace Digi.RealisticThrusters
         private const int PlayersUpdateInterval = 60 * 10; // forced instant from player connect/disconnect events too
         private int PlayersUpdateAtTick = 0;
 
-        public readonly Dictionary<IMyCharacter, IMyPlayer> CharacterPlayerLookup = new Dictionary<IMyCharacter, IMyPlayer>();
+        /// <summary>
+        /// character EntityId to player
+        /// </summary>
+        public readonly Dictionary<long, IMyPlayer> CharacterPlayerLookup = new Dictionary<long, IMyPlayer>();
         private Func<IMyPlayer, bool> CollectPlayersFunc;
 
         private Rendering Rendering;
@@ -126,6 +129,8 @@ namespace Digi.RealisticThrusters
             Instance = null;
             try
             {
+                Rendering?.Dispose();
+
                 MyAPIGateway.Entities.OnEntityAdd -= EntityAdded;
                 MyVisualScriptLogicProvider.PlayerConnected -= PlayersChanged;
                 MyVisualScriptLogicProvider.PlayerDisconnected -= PlayersChanged;
@@ -137,7 +142,7 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        public void SchedulePerTick(GridLogic gridLogic)
+        public void EnablePerTick(GridLogic gridLogic)
         {
             Queue.Enqueue(gridLogic);
             QueueHasItems = true;
@@ -171,7 +176,7 @@ namespace Digi.RealisticThrusters
         {
             try
             {
-                RealisticThrustersMod.AssertThread(nameof(EntityAdded)); // DEBUG assert thread
+                CheckThread(nameof(EntityAdded));
 
                 var grid = ent as MyCubeGrid;
                 if(grid != null && grid.CreatePhysics)
@@ -233,7 +238,7 @@ namespace Digi.RealisticThrusters
 
             if(p.Character != null)
             {
-                CharacterPlayerLookup[p.Character] = p;
+                CharacterPlayerLookup[p.Character.EntityId] = p;
             }
 
             return false;
@@ -246,7 +251,7 @@ namespace Digi.RealisticThrusters
 
         void GridMarkedForClose(MyEntity ent)
         {
-            RealisticThrustersMod.AssertThread(nameof(GridMarkedForClose)); // DEBUG assert thread
+            CheckThread(nameof(GridMarkedForClose));
 
             if(!(ent is MyCubeGrid))
             {
@@ -375,18 +380,28 @@ namespace Digi.RealisticThrusters
                 if(Profiling)
                 {
                     ProfileSW.Stop();
-                    ProfileHistory.Enqueue(ProfileSW.Elapsed);
-                    if(ProfileHistory.Count > 60 * 2)
-                        ProfileHistory.Dequeue();
-
-                    DrawProfiling();
                 }
             }
         }
 
         public override void Draw()
         {
+            if(Profiling)
+                ProfileSW.Start(); // resume
+
             Rendering?.Draw();
+
+            if(Profiling)
+            {
+                ProfileSW.Stop();
+                ProfileHistory.Enqueue(ProfileSW.Elapsed);
+                ProfileSW.Reset(); // in case game is paused
+
+                if(ProfileHistory.Count > 60 * 2)
+                    ProfileHistory.Dequeue();
+
+                DrawProfiling();
+            }
         }
 
         Stopwatch ProfileSW = Profiling ? new Stopwatch() : null;
@@ -426,7 +441,7 @@ namespace Digi.RealisticThrusters
                 float min = (float)ProfileHistory.Min(ts => ts.TotalMilliseconds);
                 float max = (float)ProfileHistory.Max(ts => ts.TotalMilliseconds);
                 const string Format = "0.##########";
-                string text = $"Latest: {lastMs.ToString(Format)}\n" +
+                string text = $"Latest: {lastMs.ToString(Format)} ms\n" +
                               $"Avg: {avg.ToString(Format)} ms\n" +
                               $"Min: {min.ToString(Format)} ms\n" +
                               $"Max: {max.ToString(Format)} ms";
@@ -440,7 +455,7 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        public static void AssertThread(object caller)
+        public static void CheckThread(object caller)
         {
             var threadId = Environment.CurrentManagedThreadId;
             if(threadId != Instance.MainThreadId)

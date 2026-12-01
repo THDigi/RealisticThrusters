@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Text;
 using Sandbox.Game.Entities;
 using Sandbox.ModAPI;
 using VRage.Game;
 using VRage.Game.ModAPI;
+using VRage.ModAPI;
 using VRage.Utils;
 using VRageMath;
 using static VRageRender.MyBillboard;
@@ -22,47 +24,109 @@ namespace Digi.RealisticThrusters
             /// </summary>
             public int AxisIndex;
 
-            public Vector3D ForceWeightedPositions;
-            public double TotalForce;
-            public List<Vector3> ThrusterPositions = new List<Vector3>();
+            /// <summary>
+            /// Grid-local added thruster positions weighted by their force
+            /// </summary>
+            public Vector3D ForceWeightedLocalPositions;
 
-            public PerSideData(int axisIndex, Vector4 lineColor)
+            public double TotalForce;
+
+            //public List<Vector3> BlockPositions = new List<Vector3>();
+
+            /// <summary>
+            /// Calculated from <see cref="ForceWeightedLocalPositions"/> divided by <see cref="TotalForce"/>.
+            /// Local to the grid.
+            /// </summary>
+            public Vector3D ThrustCenterLocal => ForceWeightedLocalPositions / TotalForce;
+
+            public PerSideData(int axisIndex, Vector4 color)
             {
                 AxisIndex = axisIndex;
-                Color = lineColor;
+                Color = color;
             }
 
             public void Reset()
             {
-                ThrusterPositions.Clear();
+                //BlockPositions.Clear();
                 TotalForce = 0;
-                ForceWeightedPositions = Vector3D.Zero;
+                ForceWeightedLocalPositions = Vector3D.Zero;
             }
         }
 
-        readonly PerSideData[] PerSideDatas = new PerSideData[6];
+        /// <summary>
+        /// Only currently working thrusters
+        /// </summary>
+        readonly PerSideData[] PerSideWorking = new PerSideData[6];
 
-        readonly MyStringId LineMaterial = MyStringId.GetOrCompute("WeaponLaser");
-        readonly MyStringId DotMaterial = MyStringId.GetOrCompute("WhiteDot");
-        readonly MyStringId FlatMaterial = MyStringId.GetOrCompute("Square");
+        /// <summary>
+        /// All thrusters (unfinished, broken, off)
+        /// </summary>
+        readonly PerSideData[] PerSideAll = new PerSideData[6];
+
+        readonly static MyStringId DotMaterial = MyStringId.GetOrCompute("WhiteDot");
+        readonly static MyStringId FlatMaterial = MyStringId.GetOrCompute("Square");
+        readonly static MyStringId LineMaterial = FlatMaterial;// MyStringId.GetOrCompute("WeaponLaser");
+
+        const string NumFormat = "###,###,##0.0000";
 
         readonly List<IHitInfo> TmpHits = new List<IHitInfo>();
+        readonly HashSet<IMyGridGroupData> TmpRenderedGroups = new HashSet<IMyGridGroupData>();
+        readonly StringBuilder TempSB = new StringBuilder(512);
 
         public Rendering()
         {
-            PerSideDatas[(int)Base6Directions.Direction.Right] = new PerSideData(0, Color.Red);
-            PerSideDatas[(int)Base6Directions.Direction.Left] = new PerSideData(0, new Color(255, 175, 45));
-            PerSideDatas[(int)Base6Directions.Direction.Up] = new PerSideData(1, Color.Lime);
-            PerSideDatas[(int)Base6Directions.Direction.Down] = new PerSideData(1, new Color(175, 255, 45));
-            PerSideDatas[(int)Base6Directions.Direction.Backward] = new PerSideData(2, Color.Blue);
-            PerSideDatas[(int)Base6Directions.Direction.Forward] = new PerSideData(2, new Color(45, 175, 226));
+            GridDataCache = new Dictionary<IMyCubeGrid, GridCache>();
+
+            AssignPerSide(Base6Directions.Direction.Right, 0, Color.Red);
+            AssignPerSide(Base6Directions.Direction.Left, 0, new Color(255, 175, 45));
+            AssignPerSide(Base6Directions.Direction.Up, 1, Color.Lime);
+            AssignPerSide(Base6Directions.Direction.Down, 2, new Color(175, 255, 45));
+            AssignPerSide(Base6Directions.Direction.Backward, 2, Color.Blue);
+            AssignPerSide(Base6Directions.Direction.Forward, 2, new Color(45, 175, 226));
+        }
+
+        public void Dispose()
+        {
+            GridDataCache = null;
+        }
+
+        void AssignPerSide(Base6Directions.Direction direction, int axisIndex, Color color)
+        {
+            int idx = (int)direction;
+
+            PerSideWorking[idx] = new PerSideData(axisIndex, color);
+            PerSideAll[idx] = new PerSideData(axisIndex, Desaturate(color, 0.5f));
+        }
+
+        static Vector4 ColorTweak(Color color)
+        {
+            var c = color.ToVector4();
+            //c *= 10f;
+            //c.W = 1f;
+            return c;
+        }
+
+        static Color Desaturate(Color color, float reduceBy)
+        {
+            var hsv = color.ColorToHSVDX11();
+            hsv.Y -= reduceBy;
+            return hsv.HSVtoColor();
         }
 
         public void Draw()
         {
             if(MyCubeGrid.ShowCenterOfMass)
             {
+                // TODO work with buildinfo to not show duplicated info...
                 DrawCenterOfThrust();
+            }
+            else if(GridDataCache.Count > 0)
+            {
+                foreach(var val in GridDataCache.Values)
+                {
+                    val.Dispose();
+                }
+                GridDataCache.Clear();
             }
 
             if(RealisticThrustersMod.TestDebugDraw)
@@ -70,6 +134,43 @@ namespace Digi.RealisticThrusters
                 DrawDebug();
             }
         }
+
+        class GridCache
+        {
+            public readonly IMyCubeGrid Grid;
+            public const int TicksBetweenRecalc = 60 * 3;
+
+            public int RecalculateAtTick;
+            public Vector3D[] ThrustCenterLocalWorking = new Vector3D[6];
+            public Vector3D[] ThrustCenterLocalAll = new Vector3D[6];
+
+            /// <summary>
+            /// To avoid recalculating all grids in the same tick
+            /// </summary>
+            static int GlobalTickOffset = 0;
+
+            public GridCache(IMyCubeGrid grid)
+            {
+                Grid = grid;
+                RecalculateAtTick = MyAPIGateway.Session.GameplayFrameCounter + TicksBetweenRecalc + GlobalTickOffset; // only the first recalc needs to be offset
+                GlobalTickOffset = (GlobalTickOffset + 1) % TicksBetweenRecalc;
+
+                Grid.OnMarkForClose += GridClosed;
+            }
+
+            public void Dispose()
+            {
+                Grid.OnMarkForClose -= GridClosed;
+                GridDataCache.Remove(Grid);
+            }
+
+            void GridClosed(IMyEntity ent)
+            {
+                Dispose();
+            }
+        }
+
+        static Dictionary<IMyCubeGrid, GridCache> GridDataCache;
 
         void DrawCenterOfThrust()
         {
@@ -79,138 +180,328 @@ namespace Digi.RealisticThrusters
                 Vector3D camPos = cam.Position;
                 RayD camRay = new RayD(camPos, cam.WorldMatrix.Forward);
 
-                float pulse = Pulse(0.8f, 1.5f, 0.5f);
+                TmpRenderedGroups.Clear();
 
                 foreach(var logic in RealisticThrustersMod.Instance.GridLogic)
                 {
                     // MyRenderComponentCubeGrid does many of these checks too, making the same ones here for consistency
-
-                    if(logic.Grid.IsStatic || logic.Grid.Physics == null || !logic.Grid.Physics.HasRigidBody)
+                    var grid = logic.Grid;
+                    if(grid.IsStatic || grid.Physics == null || !grid.Physics.HasRigidBody)
                         continue;
 
-                    Vector3D groupCoM = MyGridPhysicalGroupData.GetGroupSharedProperties(logic.Grid).CoMWorld;
-                    double distSq = Vector3D.DistanceSquared(groupCoM, camPos);
-
-                    if(distSq > 200 * 200)
+                    if(!cam.IsInFrustum(grid.PositionComp.WorldAABB))
                         continue;
 
-                    bool viewClear = true;
-                    if(distSq > 30 * 30)
+                    Vector3D groupCoM = MyGridPhysicalGroupData.GetGroupSharedProperties(grid).CoMWorld;
+
+                    #region Check distance and if CoM is visible
                     {
-                        TmpHits.Clear();
-                        MyAPIGateway.Physics.CastRay(camPos, groupCoM, TmpHits, CollisionLayers.DynamicDoubledCollisionLayer);
+                        double distSqCoM = Vector3D.DistanceSquared(groupCoM, camPos);
+                        if(distSqCoM > 200 * 200)
+                            continue;
 
-                        foreach(var hit in TmpHits)
+                        bool viewClear = true;
+                        if(distSqCoM > 30 * 30)
                         {
-                            if(hit.HitEntity != logic.Grid)
+                            TmpHits.Clear();
+                            MyAPIGateway.Physics.CastRay(camPos, groupCoM, TmpHits, CollisionLayers.DynamicDoubledCollisionLayer);
+
+                            foreach(var hit in TmpHits)
                             {
-                                viewClear = false;
-                                break;
+                                if(hit.HitEntity != grid)
+                                {
+                                    viewClear = false;
+                                    break;
+                                }
                             }
                         }
+
+                        if(!viewClear)
+                            continue;
                     }
+                    #endregion
 
-                    if(!viewClear)
-                        continue;
+                    TmpAimed.Clear();
+                    MatrixD gridMatrix = grid.PositionComp.WorldMatrixRef;
+                    BoundingBox gridLocalBB = grid.PositionComp.LocalAABB;
+                    gridLocalBB.Inflate(grid.GridSizeHalfVector);
 
-                    for(int i = 0; i < 6; i++)
+                    const float thick = 0.025f;
+
+                    bool forceRecalculate = false;
+                    GridCache cache;
+                    if(!GridDataCache.TryGetValue(grid, out cache))
                     {
-                        PerSideDatas[i].Reset();
+                        cache = new GridCache(grid);
+                        GridDataCache.Add(grid, cache);
+                        forceRecalculate = true;
                     }
 
-                    MatrixD gridMatrix = logic.Grid.PositionComp.WorldMatrixRef;
-
-                    foreach(var thruster in logic.Grid.GetFatBlocks<MyThrust>())
+                    #region Gather per-thrust data
+                    int tick = MyAPIGateway.Session.GameplayFrameCounter;
+                    if(forceRecalculate || tick >= cache.RecalculateAtTick)
                     {
-                        // must match where the forces are being applied by this mod!
-                        Vector3D localPos = (thruster.Max + thruster.Min) * logic.Grid.GridSizeHalf;
-                        float force = thruster.BlockDefinition.ForceMagnitude;
+                        if(!forceRecalculate)
+                            cache.RecalculateAtTick = tick + GridCache.TicksBetweenRecalc;
 
-                        int idx = (int)thruster.Orientation.Forward;
-                        var data = PerSideDatas[idx];
-                        data.ForceWeightedPositions += localPos * force;
-                        data.TotalForce += force;
-                        data.ThrusterPositions.Add(localPos);
+                        for(int i = 0; i < 6; i++)
+                        {
+                            PerSideWorking[i].Reset();
+                            PerSideAll[i].Reset();
+                        }
+
+                        foreach(MyCubeBlock block in grid.GetFatBlocks())
+                        {
+                            var thruster = block as IMyThrust;
+                            if(thruster == null)
+                                continue;
+
+                            // must match where the forces are being applied by this mod!
+                            Vector3D localPos = (thruster.Max + thruster.Min) * grid.GridSizeHalf;
+                            float maxForce = thruster.MaxEffectiveThrust; // includes current atmosphere conditions and modAPI multiplier
+
+                            int idx = (int)thruster.Orientation.Forward;
+
+                            if(thruster.IsWorking)
+                            {
+                                var dataW = PerSideWorking[idx];
+                                dataW.ForceWeightedLocalPositions += localPos * maxForce;
+                                dataW.TotalForce += maxForce;
+                                //dataW.BlockPositions.Add(localPos);
+                            }
+
+                            var dataA = PerSideAll[idx];
+                            dataA.ForceWeightedLocalPositions += localPos * maxForce;
+                            dataA.TotalForce += maxForce;
+                            //dataA.BlockPositions.Add(localPos);
+                        }
+
+                        for(int i = 0; i < 6; i++)
+                        {
+                            var data = PerSideWorking[i];
+                            if(Math.Abs(data.TotalForce) < 1e-9)
+                                cache.ThrustCenterLocalWorking[i] = new Vector3D(double.NaN);
+                            else
+                                cache.ThrustCenterLocalWorking[i] = data.ThrustCenterLocal;
+                        }
+
+                        for(int i = 0; i < 6; i++)
+                        {
+                            var data = PerSideAll[i];
+                            if(Math.Abs(data.TotalForce) < 1e-9)
+                                cache.ThrustCenterLocalAll[i] = new Vector3D(double.NaN);
+                            else
+                                cache.ThrustCenterLocalAll[i] = data.ThrustCenterLocal;
+                        }
+
+                        //MyCubeBlock refBlock = grid.MainCockpit
+                        //                    ?? grid.MainRemoteControl
+                        //                    ?? ((IMyCubeGrid)grid).ControlSystem.CurrentShipController as MyCubeBlock
+                        //                    ?? grid.OccupiedBlocks.FirstOrDefault()
+                        //                    ?? grid.GetFatBlocks<MyShipController>().FirstOrDefault(); // TODO include in said cache too
+                        //MyBlockOrientation shipOrient = refBlock?.Orientation ?? new MyBlockOrientation();
                     }
+                    #endregion
 
-                    BoundingBox gridBB = logic.Grid.PositionComp.LocalAABB;
-                    float thick = logic.Grid.GridSizeEnum == MyCubeSize.Large ? 0.25f : 0.05f;
-                    const float OnTopAlpha = 0.6f;
-
+                    #region Draw group CoM
                     // draw group CoM as game doesn't show it
+                    // only render once per group
+                    var gridGroup = grid.GetGridGroup(GridLinkTypeEnum.Physical);
+                    if(TmpRenderedGroups.Add(gridGroup))
                     {
                         Vector3D groupCoMOnTop = groupCoM;
                         float depth = ConvertToAlwaysOnTop(ref groupCoMOnTop);
 
-                        MyTransparentGeometry.AddPointBillboard(DotMaterial, Color.White, groupCoM, thick, 0, blendType: BlendTypeEnum.PostPP);
-                        MyTransparentGeometry.AddPointBillboard(DotMaterial, Color.White * OnTopAlpha, groupCoMOnTop, thick * depth, 0, blendType: BlendTypeEnum.PostPP);
+                        Vector4 centerColor = ColorTweak(Color.Magenta);
+                        Vector4 lineColor = ColorTweak(Color.Magenta);
 
-                        float lineLen = thick * 10;
-                        float lineThick = thick * 0.5f;
-                        for(int i = 0; i < 6; i += 2)
+                        float dotRadius = thick * 4;
+                        //MyTransparentGeometry.AddPointBillboard(DotMaterial, centerColor, groupCoM, dotRadius, 0, blendType: BlendTypeEnum.PostPP);
+                        MyTransparentGeometry.AddPointBillboard(DotMaterial, centerColor, groupCoMOnTop, dotRadius * depth, 0, blendType: BlendTypeEnum.PostPP);
+
+                        for(int dirIdx = 0; dirIdx < 6; dirIdx += 2)
                         {
-                            var dir = gridMatrix.GetDirectionVector((Base6Directions.Direction)i);
-                            MyTransparentGeometry.AddLineBillboard(LineMaterial, Color.Magenta, groupCoM - dir * lineLen, dir * lineLen, 2f, lineThick, blendType: BlendTypeEnum.PostPP);
-                            MyTransparentGeometry.AddLineBillboard(LineMaterial, Color.Magenta * OnTopAlpha, groupCoMOnTop - dir * (lineLen * depth), dir * (lineLen * depth), 2f, lineThick * depth, blendType: BlendTypeEnum.PostPP);
+                            Vector3D dirVec = gridMatrix.GetDirectionVector((Base6Directions.Direction)dirIdx);
+                            int axisIdx = dirIdx / 2;
+
+                            Vector3D lineStart = SnapToBoxFace(gridLocalBB, groupCoM, dirVec, gridMatrix);
+                            Vector3D lineEnd = SnapToBoxFace(gridLocalBB, groupCoM, -dirVec, gridMatrix);
+
+                            AimedAtLine(lineStart, lineEnd, camRay, "Group center of mass");
+
+                            //MyTransparentGeometry.AddLineBillboard(LineMaterial, lineColor, lineStart, (lineEnd - lineStart), 1f, thick, blendType: BlendTypeEnum.PostPP);
+                            //MyTransparentGeometry.AddPointBillboard(DotMaterial, lineColor, lineEnd, thick, 0, blendType: BlendTypeEnum.PostPP);
+
+                            ConvertToAlwaysOnTop(ref lineStart);
+                            ConvertToAlwaysOnTop(ref lineEnd);
+                            MyTransparentGeometry.AddLineBillboard(LineMaterial, lineColor, lineStart, (lineEnd - lineStart), 1f, thick * depth, blendType: BlendTypeEnum.PostPP);
+
+                            // round both line ends
+                            MyTransparentGeometry.AddPointBillboard(DotMaterial, lineColor, lineStart, thick * depth, 0, blendType: BlendTypeEnum.PostPP);
+                            MyTransparentGeometry.AddPointBillboard(DotMaterial, lineColor, lineEnd, thick * depth, 0, blendType: BlendTypeEnum.PostPP);
                         }
 
+                        /*
                         var aimTarget = new BoundingSphereD(groupCoM, thick * 3);
                         double? hitDist = camRay.Intersects(aimTarget);
                         if(hitDist.HasValue)
                         {
-                            DrawTextAtWorld(groupCoM, "Combined center of mass", Color.Yellow, scaleWithDistance: true);
-                        }
-                    }
+                            TempSB.Clear().Append("Group center of mass").Append('\n');
 
-                    //MyBlockOrientation shipOrientationRef = logic.Grid.MainCockpit?.Orientation ?? logic.Grid.MainRemoteControl?.Orientation ?? new MyBlockOrientation();
+                            //var biggestGrid = grid.GetBiggestGridInGroup();
+                            //Vector3D distanceVec = (biggestGrid.PositionComp.WorldAABB.Center - groupCoM);
+                            //TempSB.Append("Distance from biggest grid's geometric center:\n");
+                            //TempSB.Append("  X: ").Append(distanceVec.Dot(gridMatrix.Right).ToString(NumFormat)).Append(" m\n");
+                            //TempSB.Append("  Y: ").Append(distanceVec.Dot(gridMatrix.Up).ToString(NumFormat)).Append(" m\n");
+                            //TempSB.Append("  Z: ").Append(distanceVec.Dot(gridMatrix.Backward).ToString(NumFormat)).Append(" m\n");
+
+                            TempSB.Length -= 1; // remove last newline
+
+                            DrawTextAtWorld(groupCoM, TempSB.ToString(), Color.White, scaleWithDistance: true);
+                        }
+                        */
+                    }
+                    #endregion
+
+                    float pulse = Pulse(0.8f, 1.5f, 0.5f);
+
+                    bool shiftHeld = MyAPIGateway.Input.IsAnyShiftKeyPressed();
+
+                    #region Draw per-side center of thrust
+                    Vector3D[] thrustCenters = shiftHeld ? cache.ThrustCenterLocalAll : cache.ThrustCenterLocalWorking;
 
                     for(int i = 0; i < 6; i++)
                     {
-                        var data = PerSideDatas[i];
-                        if(Math.Abs(data.TotalForce) < 1e-9)
+                        Vector3D thrustCenterLocal = thrustCenters[i];
+                        if(double.IsNaN(thrustCenterLocal.X))
                             continue;
 
-                        Vector3D thrustCenter = Vector3D.Transform(data.ForceWeightedPositions / data.TotalForce, ref gridMatrix);
+                        Vector3D thrustCenter = Vector3D.Transform(thrustCenterLocal, ref gridMatrix);
 
                         var dir = (Base6Directions.Direction)i;
                         Vector3D forceDir = gridMatrix.GetDirectionVector(dir);
 
-                        Vector3D lineStart = SnapToBoxFace(gridBB, thrustCenter, forceDir, gridMatrix);
-                        Vector3D lineDirVec = (groupCoM - lineStart);
-                        lineDirVec = forceDir * Vector3D.Dot(lineDirVec, forceDir); // project, aka remove other directions from dirVec
+                        Vector3D lineStart = thrustCenter;
+                        Vector3D lineEnd = SnapToBoxFace(gridLocalBB, thrustCenter, forceDir, gridMatrix);
 
-                        MyTransparentGeometry.AddLineBillboard(LineMaterial, data.Color, lineStart, lineDirVec, 1f, thick, BlendTypeEnum.PostPP);
+                        // offset start towards groupCOM
+                        //lineStart += forceDir * Vector3D.Dot(groupCoM - lineStart, forceDir);
+
+                        AimedAtLine(lineStart, lineEnd, camRay, shiftHeld ? "Center of thrust (all)" : "Center of thrust (working)\n(hold Shift to include non-working)");
+
+                        //Vector3D lineDirVec = (groupCoM - lineStart);
+                        //lineDirVec = forceDir * Vector3D.Dot(lineDirVec, forceDir); // project, aka remove other directions from dirVec
 
                         Vector3D perpendicular = Vector3D.CalculatePerpendicularVector(forceDir);
-                        Vector3D conePosOffset = forceDir * -thick; // offset to blend with the line
-                        Vector3D coneRadiusVec = perpendicular * (thick * 2);
-                        Vector3D coneHeightVec = forceDir * (thick * 3);
-                        DrawThrustCone(lineStart + conePosOffset, coneRadiusVec, coneHeightVec, data.Color);
+                        Vector3D coneRadiusVec = perpendicular * (thick * 8);
+                        Vector3D coneHeightVec = forceDir * (thick * 15);
+                        Vector3D conePosOffset = coneHeightVec * -0.25;
+
+                        var color = (shiftHeld ? PerSideAll[i] : PerSideWorking[i]).Color;
+
+                        /*
+                        Vector4 colorUnobstructed = ColorTweak(color);
+                        MyTransparentGeometry.AddLineBillboard(LineMaterial, colorUnobstructed, lineStart, (lineEnd - lineStart), 1f, thick, BlendTypeEnum.PostPP);
+                        DrawThrustCone(lineStart + conePosOffset, coneRadiusVec, coneHeightVec, colorUnobstructed);
+                        */
 
                         {
-                            Vector3D centerWorldOnTop = lineStart;
-                            float depth = ConvertToAlwaysOnTop(ref centerWorldOnTop);
+                            Vector3D lineStartTop = lineStart;
+                            Vector3D lineEndTop = lineEnd;
+                            Vector3D thrustCenterTop = thrustCenter;
+                            float depth = ConvertToAlwaysOnTop(ref lineStartTop);
+                            ConvertToAlwaysOnTop(ref lineEndTop);
+                            ConvertToAlwaysOnTop(ref thrustCenterTop);
 
-                            Vector4 colorOnTop = data.Color * OnTopAlpha;
-                            MyTransparentGeometry.AddLineBillboard(LineMaterial, colorOnTop, centerWorldOnTop, lineDirVec * depth, 1f, thick * depth, BlendTypeEnum.PostPP);
+                            Vector4 colorSeeThrough = ColorTweak(color);
+                            MyTransparentGeometry.AddLineBillboard(LineMaterial, colorSeeThrough, lineStartTop, (lineEndTop - lineStartTop), 1f, thick * depth, BlendTypeEnum.PostPP);
 
-                            DrawThrustCone(centerWorldOnTop + conePosOffset * depth, coneRadiusVec * depth, coneHeightVec * depth, data.Color);
+                            DrawThrustCone(thrustCenterTop + conePosOffset * depth, coneRadiusVec * depth, coneHeightVec * depth, colorSeeThrough);
+
+                            // round off the line end
+                            MyTransparentGeometry.AddPointBillboard(DotMaterial, colorSeeThrough, lineEndTop, thick * depth, 0, blendType: BlendTypeEnum.PostPP);
                         }
 
+                        /*
                         var aimTarget = new BoundingSphereD(lineStart, thick * 3);
                         double? hitDist = camRay.Intersects(aimTarget);
                         if(hitDist.HasValue)
                         {
-                            foreach(var local in data.ThrusterPositions)
+                            foreach(var local in data.BlockPositions)
                             {
                                 Vector3D thrusterPos = Vector3D.Transform(local, ref gridMatrix);
                                 MyTransparentGeometry.AddLineBillboard(LineMaterial, data.Color * pulse, thrusterPos, (lineStart - thrusterPos), 1f, thick * 0.5f, BlendTypeEnum.AdditiveTop);
                                 MyTransparentGeometry.AddPointBillboard(DotMaterial, data.Color * pulse, thrusterPos, thick * 0.25f, 0, blendType: BlendTypeEnum.AdditiveTop);
                             }
 
-                            DrawTextAtWorld(lineStart, "Center of thrust", Color.Yellow, scaleWithDistance: true);
+                            var nameDir = GetThrustDirectionName(shipOrient.TransformDirection(dir));
+                            TempSB.Clear().Append("Center of thrust for ").Append(nameDir.ToLower()).Append(" side \n");
+
+                            var perp1 = Base6Directions.GetPerpendicular(dir);
+                            var perp2 = Base6Directions.GetCross(dir, perp1);
+
+                            Vector3D distanceVec = thrustCenter - groupCoM;
+                            double onAxis = Vector3D.Dot(distanceVec, gridMatrix.GetDirectionVector(dir));
+                            double distP1 = Vector3D.Dot(distanceVec, gridMatrix.GetDirectionVector(perp1));
+                            double distP2 = Vector3D.Dot(distanceVec, gridMatrix.GetDirectionVector(perp2));
+
+                            if(distP1 < 0)
+                            {
+                                distP1 = -distP1;
+                                perp1 = Base6Directions.GetOppositeDirection(perp1);
+                            }
+
+                            if(distP2 < 0)
+                            {
+                                distP2 = -distP2;
+                                perp2 = Base6Directions.GetOppositeDirection(perp2);
+                            }
+
+                            string axisLabel = nameDir;
+                            if(onAxis < 0)
+                            {
+                                onAxis = -onAxis;
+                                axisLabel = GetThrustDirectionName(shipOrient.TransformDirection(Base6Directions.GetOppositeDirection(dir)));
+                            }
+
+                            string distP1label = GetThrustDirectionName(shipOrient.TransformDirection(perp1));
+                            string distP2label = GetThrustDirectionName(shipOrient.TransformDirection(perp2));
+
+                            TempSB.Append("Distances relative to Group CoM:\n");
+                            TempSB.Append("  ").Append(distP1label).Append(": ").Append(distP1.ToString(NumFormat)).Append(" m\n");
+                            TempSB.Append("  ").Append(distP2label).Append(": ").Append(distP2.ToString(NumFormat)).Append(" m\n");
+                            TempSB.Append("  ").Append(axisLabel).Append(": ").Append(onAxis.ToString(NumFormat)).Append(" m\n");
+
+                            TempSB.Length -= 1; // remove last newline
+
+                            DrawTextAtWorld(lineStart, TempSB.ToString(), Color.White, scaleWithDistance: true);
+                        }
+                        */
+                    }
+                    #endregion
+
+                    #region Draw aimed info
+                    if(TmpAimed.Count > 0)
+                    {
+                        AimInfo closestAim = default(AimInfo);
+                        double closestDistSq = double.MaxValue;
+
+                        foreach(AimInfo aim in TmpAimed)
+                        {
+                            double distSq = Vector3D.DistanceSquared(aim.Point, camPos);
+                            if(closestDistSq > distSq)
+                            {
+                                closestDistSq = distSq;
+                                closestAim = aim;
+                            }
+                        }
+
+                        if(closestAim.Info != null)
+                        {
+                            DrawTextAtWorld(closestAim.Point, closestAim.Info, Color.White, scaleWithDistance: true);
                         }
                     }
+                    #endregion
                 }
             }
             catch(Exception e)
@@ -219,6 +510,61 @@ namespace Digi.RealisticThrusters
             }
 
             TmpHits.Clear();
+            TmpRenderedGroups.Clear();
+        }
+
+        readonly List<AimInfo> TmpAimed = new List<AimInfo>();
+
+        struct AimInfo
+        {
+            public Vector3D Point;
+            public string Info;
+        }
+
+        void AimedAtLine(Vector3D lineStart, Vector3D lineEnd, RayD aimRay, string info)
+        {
+            const double MaxDistance = 50;
+            const double AimableRadius = 0.5;
+
+            Vector3D lineDir = lineEnd - lineStart;
+            double lineLen = lineDir.Normalize();
+
+            Vector3D point, ignore;
+            if(!ClosestPointsOnLines(out point, out ignore, lineEnd, lineDir, aimRay.Position, aimRay.Direction))
+                return;
+
+            if(Vector3D.DistanceSquared(point, aimRay.Position) > MaxDistance * MaxDistance)
+                return;
+
+            // check if point is on the line
+            double distanceAlongLine = Vector3D.Dot(lineEnd - point, lineDir);
+            if(distanceAlongLine <= 0 || distanceAlongLine > lineLen)
+                return;
+
+            // check if aimed line is close enough to the other line
+            double radiusSq = Vector3D.Cross(aimRay.Direction, point - aimRay.Position).LengthSquared(); // from MyUtils.GetPointLineDistance
+            if(radiusSq <= AimableRadius * AimableRadius)
+            {
+                TmpAimed.Add(new AimInfo()
+                {
+                    Point = point,
+                    Info = info,
+                });
+            }
+        }
+
+        static string GetThrustDirectionName(Base6Directions.Direction dir)
+        {
+            switch(dir)
+            {
+                case Base6Directions.Direction.Right: return "Right";
+                case Base6Directions.Direction.Left: return "Left";
+                case Base6Directions.Direction.Up: return "Top";
+                case Base6Directions.Direction.Down: return "Bottom";
+                case Base6Directions.Direction.Backward: return "Back";
+                case Base6Directions.Direction.Forward: return "Front";
+                default: return "UNKNOWN";
+            }
         }
 
         static Vector3D SnapToBoxFace(BoundingBox localBB, Vector3D worldPos, Vector3D worldDir, MatrixD gridWorld)
@@ -295,18 +641,6 @@ namespace Digi.RealisticThrusters
                             blendType: BlendTypeEnum.AdditiveTop);
                     }
                 }
-
-                //foreach(var logic in RealisticThrustersMod.Instance.GridLogic)
-                //{
-                //    var pos = logic.Grid.PositionComp.WorldVolume.Center;
-                //    var screen = MyAPIGateway.Session.Camera.WorldToScreen(ref pos);
-
-                //    Vector2 pos2D;
-                //    if(TryWorldToNormalized(pos, out pos2D))
-                //    {
-                //        MyScreenSpaceText.Draw(MyFontEnum.Debug, logic.ToString(), pos2D, 0.75f, Color.Yellow, MyGuiDrawAlignEnum.HORISONTAL_CENTER_AND_VERTICAL_CENTER);
-                //    }
-                //}
             }
             catch(Exception e)
             {
@@ -316,6 +650,7 @@ namespace Digi.RealisticThrusters
 
         const float DepthRatio = 0.01f;
 
+        // TODO use parenting to camera...
         static float ConvertToAlwaysOnTop(ref Vector3D vector)
         {
             MatrixD camMatrix = MyAPIGateway.Session.Camera.WorldMatrix;
@@ -323,7 +658,7 @@ namespace Digi.RealisticThrusters
             return DepthRatio;
         }
 
-        void DrawTextAtWorld(Vector3D worldPos, string text, Color color, bool scaleWithDistance = false)
+        void DrawTextAtWorld(Vector3D worldPos, string text, Color color, float scale = 0.75f, bool scaleWithDistance = false)
         {
             var cam = MyAPIGateway.Session.Camera;
             var screen = cam.WorldToScreen(ref worldPos);
@@ -347,9 +682,9 @@ namespace Digi.RealisticThrusters
             Vector2 pos2D = MyScreenSpace.PixelsToNormalized(pixels);
 
             const float refHeightPxAtScale1 = 12f;
-            float scale = 0.6f;
             if(scaleWithDistance)
             {
+                float originalScale = scale;
                 float pxPerMeter = (float)(cam.ProjectionMatrix.M22 * 0.5 * cam.ViewportSize.Y / clip.W);
                 // M22 = 1 / tan(verticalFov / 2), so FOV is handled automatically
 
@@ -358,8 +693,15 @@ namespace Digi.RealisticThrusters
 
                 // convert to a scale using a measured reference
                 scale = targetPx / refHeightPxAtScale1;
-                scale = MathHelper.Clamp(scale, 0.4f, 1f);
+                scale = MathHelper.Clamp(scale, 0.4f, 1f) * originalScale;
             }
+
+            Vector2 textSize = MyScreenSpaceText.Measure(MyFontEnum.Debug, text, scale);
+
+            textSize += MyScreenSpace.PixelSizeToNormalized(new Vector2(16, 16));
+            float bgOpacity = MyAPIGateway.Session?.Config?.UIBkOpacity ?? 0.75f;
+
+            MyScreenSpaceSprite.Draw(FlatMaterial, pos2D, textSize, new Color(41, 54, 62) * bgOpacity, MyGuiDrawAlignEnum.HORISONTAL_CENTER_AND_VERTICAL_CENTER);
 
             MyScreenSpaceText.Draw(MyFontEnum.Debug, text, pos2D, scale, color, MyGuiDrawAlignEnum.HORISONTAL_CENTER_AND_VERTICAL_CENTER);
         }
@@ -377,5 +719,36 @@ namespace Digi.RealisticThrusters
             float ratio = (sin + 1) * 0.5f;
             return MathHelper.Lerp(min, max, ratio);
         }
+
+        /// <summary>
+        /// From https://stackoverflow.com/questions/22303495/translate-python-in-to-unity-c-sharp-maths-or-how-to-find-shortest-distance-be
+        /// </summary>
+        public static bool ClosestPointsOnLines(out Vector3D closestPointLine1, out Vector3D closestPointLine2,
+            Vector3D linePoint1, Vector3D lineVec1, Vector3D linePoint2, Vector3D lineVec2)
+        {
+            closestPointLine1 = Vector3D.Zero;
+            closestPointLine2 = Vector3D.Zero;
+
+            float a = Vector3.Dot(lineVec1, lineVec1);
+            float b = Vector3.Dot(lineVec1, lineVec2);
+            float e = Vector3.Dot(lineVec2, lineVec2);
+
+            float d = a * e - b * b;
+
+            if(d == 0.0f) // lines are parallel
+                return false;
+
+            Vector3 r = linePoint1 - linePoint2;
+            float c = Vector3.Dot(lineVec1, r);
+            float f = Vector3.Dot(lineVec2, r);
+
+            float s = (b * f - c * e) / d;
+            float t = (a * f - c * b) / d;
+
+            closestPointLine1 = linePoint1 + lineVec1 * s;
+            closestPointLine2 = linePoint2 + lineVec2 * t;
+            return true;
+        }
+
     }
 }
