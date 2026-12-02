@@ -441,7 +441,7 @@ namespace Digi.RealisticThrusters
         bool IsPlayerControlled()
         {
             IMyCubeGrid gridAPI = Grid;
-            var ctrl = gridAPI.ControlSystem.CurrentShipController;
+            var ctrl = gridAPI.ControlSystem?.CurrentShipController;
             if(ctrl == null)
                 return false;
 
@@ -452,9 +452,20 @@ namespace Digi.RealisticThrusters
                 return false;
             }
 
+            if(shipCtrl.Pilot == null)
+            {
+                // DEBUG mainly informative
+                Log.Error("[DEBUG] IsPlayerControlled() :: CurrentShipController's Pilot is null'");
+                return false;
+            }
+
+            var lookup = RealisticThrustersMod.Instance?.CharacterPlayerLookup;
+            if(lookup == null)
+                throw new Exception($"IsPlayerControlled() :: {(RealisticThrustersMod.Instance == null ? "Instance" : "CharacterPlayerLookup")} is null!");
+
             // IMyCharacter.IsPlayer is not very reliable for excluding bots, but IMyPlayer.IsBot is.
             IMyPlayer player;
-            if(RealisticThrustersMod.Instance.CharacterPlayerLookup.TryGetValue(shipCtrl.Pilot.EntityId, out player))
+            if(lookup.TryGetValue(shipCtrl.Pilot.EntityId, out player))
             {
                 return !player.IsBot;
             }
