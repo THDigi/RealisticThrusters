@@ -453,11 +453,7 @@ namespace Digi.RealisticThrusters
             }
 
             if(shipCtrl.Pilot == null)
-            {
-                // DEBUG mainly informative
-                Log.Error("[DEBUG] IsPlayerControlled() :: CurrentShipController's Pilot is null'");
                 return false;
-            }
 
             var lookup = RealisticThrustersMod.Instance?.CharacterPlayerLookup;
             if(lookup == null)

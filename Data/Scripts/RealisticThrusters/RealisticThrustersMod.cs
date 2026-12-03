@@ -389,7 +389,14 @@ namespace Digi.RealisticThrusters
             if(Profiling)
                 ProfileSW.Start(); // resume
 
-            Rendering?.Draw();
+            try
+            {
+                Rendering?.Draw();
+            }
+            catch(Exception e)
+            {
+                Log.Error(e);
+            }
 
             if(Profiling)
             {

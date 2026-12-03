@@ -124,7 +124,7 @@ namespace Digi.RealisticThrusters
             {
                 foreach(var val in GridDataCache.Values)
                 {
-                    val.Dispose();
+                    val.Dispose(removeFromCache: false); // no remove to avoid collection modified
                 }
                 GridDataCache.Clear();
             }
@@ -158,10 +158,12 @@ namespace Digi.RealisticThrusters
                 Grid.OnMarkForClose += GridClosed;
             }
 
-            public void Dispose()
+            public void Dispose(bool removeFromCache = true)
             {
                 Grid.OnMarkForClose -= GridClosed;
-                GridDataCache.Remove(Grid);
+
+                if(removeFromCache)
+                    GridDataCache.Remove(Grid);
             }
 
             void GridClosed(IMyEntity ent)
