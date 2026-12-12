@@ -128,11 +128,6 @@ namespace Digi.RealisticThrusters
                 }
                 GridDataCache.Clear();
             }
-
-            if(RealisticThrustersMod.TestDebugDraw)
-            {
-                DrawDebug();
-            }
         }
 
         class GridCache
@@ -623,16 +618,36 @@ namespace Digi.RealisticThrusters
             }
         }
 
-        void DrawDebug()
+        public void DrawDebug()
         {
             try
             {
                 var material = MyStringId.GetOrCompute("WhiteDot");
 
+                bool blink = MyAPIGateway.Session.GameplayFrameCounter % 60 > 30;
+
                 foreach(var logic in RealisticThrustersMod.Instance.GridLogicPerTick)
                 {
                     if(logic.Grid.MarkedForClose)
                         continue;
+
+                    MyCubeGrid hasDisconnected = null;
+
+                    foreach(var thruster in logic.ActiveThrusters)
+                    {
+                        if(thruster.CubeGrid != logic.Grid)
+                        {
+                            Vector4 color = (blink ? Color.Red : Color.Blue).ToVector4() * 10;
+                            var sphere = thruster.PositionComp.WorldVolume;
+                            MyTransparentGeometry.AddPointBillboard(material, color,
+                                sphere.Center, (float)sphere.Radius, 0f,
+                                blendType: BlendTypeEnum.AdditiveTop);
+
+                            MyTransparentGeometry.AddLineBillboard(material, color, sphere.Center, (logic.Grid.PositionComp.WorldVolume.Center - sphere.Center), 1f, 0.5f, BlendTypeEnum.AdditiveTop);
+
+                            hasDisconnected = thruster.CubeGrid;
+                        }
+                    }
 
                     foreach(var thruster in logic.Grid.GetFatBlocks<MyThrust>())
                     {
@@ -642,6 +657,9 @@ namespace Digi.RealisticThrusters
                             sphere.Center, (float)sphere.Radius / 2f, 0f,
                             blendType: BlendTypeEnum.AdditiveTop);
                     }
+
+                    if(hasDisconnected != null)
+                        MyAPIGateway.Utilities.ShowNotification($"Unexpected disconneced thrusters! {logic.Grid.DisplayName} and {hasDisconnected.DisplayName}", 16, MyFontEnum.Red);
                 }
             }
             catch(Exception e)

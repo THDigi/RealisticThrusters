@@ -25,8 +25,15 @@ namespace Digi.RealisticThrusters
         /// </summary>
         public const string ForceRealisticTag = "force-realistic-thrust";
 
-        public const bool Profiling = false;
+        public static bool TestProfiling;
         public static bool TestDebugDraw;
+        public const string ReloadChatCommand = "/realthrust reload";
+
+        static void LoadDebugSettings()
+        {
+            CheckDebugSetting(ref TestDebugDraw, "test-debug-draw");
+            CheckDebugSetting(ref TestProfiling, "test-profiling");
+        }
 
         public static RealisticThrustersMod Instance;
 
@@ -71,15 +78,19 @@ namespace Digi.RealisticThrusters
                     Rendering = new Rendering();
                 }
 
-                // only for singleplayer as they're not sync'd
-                if(MyAPIGateway.Session.IsServer && MyAPIGateway.Session.OnlineMode == MyOnlineModeEnum.OFFLINE)
+                // only for admin local player or DS
+                if(MyAPIGateway.Session.HasCreativeRights || isDS)
                 {
                     Log.Info("Debug settings (to enable create a file with the name in mod's Storage folder):");
-                    CheckDebugSetting(ref TestDebugDraw, "test-debug-draw");
+                    LoadDebugSettings();
+                    Log.Info($"Can re-check these files in-game with this chat command: {ReloadChatCommand}");
+
+                    if(!isDS)
+                        MyAPIGateway.Utilities.MessageEntered += MessageEntered;
                 }
                 else
                 {
-                    Log.Info("Debug settings are only available for singleplayer/offline worlds");
+                    Log.Info("Debug settings are only available for admins (including singleplayer)");
                 }
 
                 CollectPlayersFunc = CollectPlayers;
@@ -135,6 +146,7 @@ namespace Digi.RealisticThrusters
                 MyVisualScriptLogicProvider.PlayerConnected -= PlayersChanged;
                 MyVisualScriptLogicProvider.PlayerDisconnected -= PlayersChanged;
                 MyAPIGateway.Session.Factions.FactionEdited -= FactionEdited;
+                MyAPIGateway.Utilities.MessageEntered -= MessageEntered;
             }
             catch(Exception e)
             {
@@ -155,12 +167,6 @@ namespace Digi.RealisticThrusters
             {
                 Log.Info($"  [{faction.Tag}] {faction.Name} - Members={faction.Members.Count}; AcceptsHumans={faction.AcceptHumans}; Auto-accept:{faction.AutoAcceptMember}; FounderIdentity={faction.FounderId}");
             }
-        }
-
-        static void CheckDebugSetting(ref bool field, string fileName)
-        {
-            field = MyAPIGateway.Utilities.FileExistsInLocalStorage(fileName, typeof(RealisticThrustersMod));
-            Log.Info($"  {fileName} = {(field ? "ON" : "Off")}");
         }
 
         /// <summary>
@@ -301,7 +307,7 @@ namespace Digi.RealisticThrusters
             // no exception catch, let it crash as this is pretty mission-critical
             try
             {
-                if(Profiling)
+                if(TestProfiling)
                     ProfileSW.Restart();
 
                 int tick = MyAPIGateway.Session.GameplayFrameCounter;
@@ -377,42 +383,57 @@ namespace Digi.RealisticThrusters
             }
             finally
             {
-                if(Profiling)
+                if(TestProfiling)
                 {
                     ProfileSW.Stop();
+
+                    if(MyAPIGateway.Utilities.IsDedicated && MyAPIGateway.Session.GameplayFrameCounter % (60 * 10) == 0)
+                    {
+                        float avg = (float)ProfileHistory.Average(ts => ts.TotalMilliseconds);
+                        float min = (float)ProfileHistory.Min(ts => ts.TotalMilliseconds);
+                        float max = (float)ProfileHistory.Max(ts => ts.TotalMilliseconds);
+                        string text = $"RealisticThrusters mod self profile: Avg: {avg.ToString(MsFormat)} ms | Min: {min.ToString(MsFormat)} ms | Max: {max.ToString(MsFormat)} ms";
+                        MyLog.Default.WriteLineAndConsole(text);
+                    }
                 }
             }
         }
 
         public override void Draw()
         {
-            if(Profiling)
-                ProfileSW.Start(); // resume
-
             try
             {
+                if(TestProfiling)
+                    ProfileSW.Start(); // intentional resume
+
                 Rendering?.Draw();
+
+                if(TestProfiling)
+                {
+                    ProfileSW.Stop();
+                    ProfileHistory.Enqueue(ProfileSW.Elapsed);
+                    ProfileSW.Reset(); // in case game is paused
+
+                    if(ProfileHistory.Count > 60 * 2)
+                        ProfileHistory.Dequeue();
+
+                    DrawProfiling();
+                }
+
+                if(TestDebugDraw)
+                {
+                    Rendering?.DrawDebug();
+                }
             }
             catch(Exception e)
             {
                 Log.Error(e);
             }
-
-            if(Profiling)
-            {
-                ProfileSW.Stop();
-                ProfileHistory.Enqueue(ProfileSW.Elapsed);
-                ProfileSW.Reset(); // in case game is paused
-
-                if(ProfileHistory.Count > 60 * 2)
-                    ProfileHistory.Dequeue();
-
-                DrawProfiling();
-            }
         }
 
-        Stopwatch ProfileSW = Profiling ? new Stopwatch() : null;
-        Queue<TimeSpan> ProfileHistory = Profiling ? new Queue<TimeSpan>() : null;
+        const string MsFormat = "0.##########";
+        readonly Stopwatch ProfileSW = new Stopwatch();
+        readonly Queue<TimeSpan> ProfileHistory = new Queue<TimeSpan>(0);
 
         void DrawProfiling()
         {
@@ -447,11 +468,11 @@ namespace Digi.RealisticThrusters
                 float avg = (float)ProfileHistory.Average(ts => ts.TotalMilliseconds);
                 float min = (float)ProfileHistory.Min(ts => ts.TotalMilliseconds);
                 float max = (float)ProfileHistory.Max(ts => ts.TotalMilliseconds);
-                const string Format = "0.##########";
-                string text = $"Latest: {lastMs.ToString(Format)} ms\n" +
-                              $"Avg: {avg.ToString(Format)} ms\n" +
-                              $"Min: {min.ToString(Format)} ms\n" +
-                              $"Max: {max.ToString(Format)} ms";
+                string text = $"RealisticThrusters mod self profile (see info.log about turning off)" +
+                              $"\nLatest: {lastMs.ToString(MsFormat)} ms" +
+                              $"\nAvg: {avg.ToString(MsFormat)} ms" +
+                              $"\nMin: {min.ToString(MsFormat)} ms" +
+                              $"\nMax: {max.ToString(MsFormat)} ms";
 
                 MyScreenSpaceText.Draw(MyFontEnum.Debug, text, new Vector2(0f, 0.01f), 0.7f, Color.White,
                     MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_TOP, layer: MyScreenSpaceLayer.AboveEverything);
@@ -470,6 +491,36 @@ namespace Digi.RealisticThrusters
                 string msg = $"{caller?.ToString() ?? "UNKNOWN"} called from thread #{threadId}";
                 Log.Error(msg);
                 MyLog.Default.WriteLineAndConsole($"[DEBUG] {Instance.ModContext.ModName}: {msg}");
+            }
+        }
+
+        static void CheckDebugSetting(ref bool field, string fileName)
+        {
+            field = MyAPIGateway.Utilities.FileExistsInLocalStorage(fileName, typeof(RealisticThrustersMod));
+            Log.Info($"  {fileName} = {(field ? "ON" : "Off")}");
+        }
+
+        void MessageEntered(string messageText, ref bool sendToOthers)
+        {
+            try
+            {
+                if(messageText.StartsWith(ReloadChatCommand, StringComparison.OrdinalIgnoreCase))
+                {
+                    if(MyAPIGateway.Session.HasCreativeRights)
+                    {
+                        Log.Info("Refreshed debug settings:");
+                        LoadDebugSettings();
+                        MyAPIGateway.Utilities.ShowMessage(ReloadChatCommand, "Reloaded debug settings.");
+                    }
+                    else
+                    {
+                        MyAPIGateway.Utilities.ShowMessage(ReloadChatCommand, "Only for admins.");
+                    }
+                }
+            }
+            catch(Exception e)
+            {
+                Log.Error(e);
             }
         }
     }
