@@ -31,7 +31,7 @@ namespace Digi.RealisticThrusters
         public bool NeedsPerTickUpdate = false;
 
         readonly HashSet<MyThrust> ActiveThrustersThread = new HashSet<MyThrust>(); // threaded use
-        SpinLockRef ActiveThrustersUniqueLock = new SpinLockRef();
+        SpinLockRef ActiveThrustersThreadLock = new SpinLockRef();
         bool ThrustersChanged = false;
 
         public readonly List<MyThrust> ActiveThrusters = new List<MyThrust>();
@@ -108,7 +108,7 @@ namespace Digi.RealisticThrusters
                 ActiveThrusters.Clear();
                 ActiveThrustersCount = 0;
 
-                using(ActiveThrustersUniqueLock.Acquire())
+                using(ActiveThrustersThreadLock.Acquire())
                 {
                     ActiveThrustersThread.Clear();
                 }
@@ -171,6 +171,7 @@ namespace Digi.RealisticThrusters
                 if(thrust != null)
                 {
                     thrust.ThrustChanged -= Thruster_StrengthChanged;
+                    Thruster_StrengthChanged(thrust, 100f, 0f); // ensure it's seen as stopped
                     return;
                 }
 
@@ -271,7 +272,7 @@ namespace Digi.RealisticThrusters
             bool modified;
             MyThrust thrust = (MyThrust)thruster;
 
-            using(ActiveThrustersUniqueLock.Acquire())
+            using(ActiveThrustersThreadLock.Acquire())
             {
                 if(add)
                     modified = ActiveThrustersThread.Add(thrust);
@@ -321,8 +322,9 @@ namespace Digi.RealisticThrusters
             {
                 ActiveThrusters.Clear();
 
-                using(ActiveThrustersUniqueLock.Acquire())
+                using(ActiveThrustersThreadLock.Acquire())
                 {
+                    ActiveThrusters.EnsureCapacity(ActiveThrustersThread.Count);
                     foreach(var thruster in ActiveThrustersThread)
                     {
                         ActiveThrusters.Add(thruster);
